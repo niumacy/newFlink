@@ -3,6 +3,16 @@ title: State & Fault Tolerance
 bookCollapseSection: true
 weight: 1
 ---
+
+This section describes how to manage state and achieve fault tolerance in Apache Flink streaming applications.
+
+## State Management
+
+- [State Backends](state_backends.html) - Overview of available state backends
+- [Caching State Backends](state_backends_cached.html) - **Project Architecture and Caching Optimization**
+- [Checkpoints](checkpoints.html) - Fault tolerance through checkpointing
+- [Savepoints](savepoints.html) - Manual state snapshots for migration
+- [Large State Tuning](large_state_tuning.html) - Optimizing performance with large state
 <!--
 Licensed to the Apache Software Foundation (ASF) under one
 or more contributor license agreements.  See the NOTICE file
