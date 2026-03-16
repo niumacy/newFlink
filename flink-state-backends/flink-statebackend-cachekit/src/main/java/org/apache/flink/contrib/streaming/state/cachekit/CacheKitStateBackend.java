@@ -198,7 +198,8 @@ public class CacheKitStateBackend extends AbstractStateBackend
                 mapBypassEnabled,
                 mapHitRateThreshold,
                 mapHitRateWindow,
-                mapIterationCacheFillEnabled);
+                mapIterationCacheFillEnabled,
+                metricGroup);
     }
 
     @Override

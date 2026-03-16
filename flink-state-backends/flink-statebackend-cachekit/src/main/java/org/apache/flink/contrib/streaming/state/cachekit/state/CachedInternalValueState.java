@@ -19,8 +19,12 @@ import org.apache.flink.contrib.streaming.state.cachekit.cache.CachePolicy;
 import org.apache.flink.contrib.streaming.state.cachekit.cache.CachePolicyType;
 import org.apache.flink.contrib.streaming.state.cachekit.cache.CaffeineCachePolicy;
 import org.apache.flink.contrib.streaming.state.cachekit.cache.LruCachePolicy;
+import org.apache.flink.metrics.Counter;
+import org.apache.flink.metrics.MetricGroup;
 import org.apache.flink.runtime.state.internal.InternalKvState;
 import org.apache.flink.runtime.state.internal.InternalValueState;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nonnull;
 
@@ -34,6 +38,8 @@ import java.util.Objects;
  * Keying: (currentKey, namespace).
  */
 public final class CachedInternalValueState<K, N, V> implements InternalValueState<K, N, V> {
+
+    private static final Logger LOG = LoggerFactory.getLogger(CachedInternalValueState.class);
 
     private final InternalValueState<K, N, V> delegate;
     private final CurrentKeyProvider<K> currentKeyProvider;
@@ -60,6 +66,15 @@ public final class CachedInternalValueState<K, N, V> implements InternalValueSta
 
     private final java.util.function.Consumer<K> keyContextSetter;
 
+    // Metrics
+    private final transient MetricGroup metrics;
+    private final Counter callsValue;
+    private final Counter callsUpdate;
+    private final Counter callsClear;
+    private final Counter cacheHits;
+    private final Counter cacheMisses;
+    private final Counter cacheBypass;
+
     // Bypass State
     private volatile boolean isBypassing = false;
     private long currentWindowAccesses = 0;
@@ -75,7 +90,8 @@ public final class CachedInternalValueState<K, N, V> implements InternalValueSta
             int lruOverflow,
             boolean bypassEnabled,
             double hitRateThreshold,
-            int hitRateWindow) {
+            int hitRateWindow,
+            MetricGroup metricsGroup) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.currentKeyProvider = Objects.requireNonNull(currentKeyProvider, "currentKeyProvider");
         this.keyContextSetter = Objects.requireNonNull(keyContextSetter, "keyContextSetter");
@@ -94,6 +110,27 @@ public final class CachedInternalValueState<K, N, V> implements InternalValueSta
 
         // L2 Cache: Remaining size (or full maxEntries)
         this.l2Cache = createCachePolicy(maxEntries, this::onL2Eviction);
+
+        // Initialize metrics
+        this.metrics = metricsGroup;
+        if (metricsGroup != null) {
+            MetricGroup cacheMetrics = metricsGroup.addGroup("cache");
+            this.callsValue = cacheMetrics.counter("calls.value");
+            this.callsUpdate = cacheMetrics.counter("calls.update");
+            this.callsClear = cacheMetrics.counter("calls.clear");
+            this.cacheHits = cacheMetrics.counter("hits");
+            this.cacheMisses = cacheMetrics.counter("misses");
+            this.cacheBypass = cacheMetrics.counter("bypass");
+            LOG.info("CacheKit Metrics initialized: callsValue, callsUpdate, callsClear, cacheHits, cacheMisses, cacheBypass");
+        } else {
+            this.callsValue = new NoOpCounter();
+            this.callsUpdate = new NoOpCounter();
+            this.callsClear = new NoOpCounter();
+            this.cacheHits = new NoOpCounter();
+            this.cacheMisses = new NoOpCounter();
+            this.cacheBypass = new NoOpCounter();
+            LOG.warn("CacheKit Metrics NOT initialized: metricsGroup is null!");
+        }
     }
 
     private void setLookupKey(K key, N namespace) {
@@ -103,6 +140,7 @@ public final class CachedInternalValueState<K, N, V> implements InternalValueSta
 
     @Override
     public V value() throws IOException {
+        callsValue.inc();
         K currentKey = currentKeyProvider.getCurrentKey();
 
         // 1. Check Sticky Cache (Always Check L0 - Fast Path)
@@ -118,6 +156,7 @@ public final class CachedInternalValueState<K, N, V> implements InternalValueSta
             // Sampling: Check cache every ~100 requests to see if we should re-enable
             opsSinceLastSample++;
             if (opsSinceLastSample < 100) {
+                cacheMisses.inc();
                 return delegate.value();
             }
             // Sample this request
@@ -175,6 +214,7 @@ public final class CachedInternalValueState<K, N, V> implements InternalValueSta
 
     @Override
     public void update(V value) throws IOException {
+        callsUpdate.inc();
         if (value == null) {
             clear();
             return;
@@ -224,6 +264,7 @@ public final class CachedInternalValueState<K, N, V> implements InternalValueSta
 
     @Override
     public void clear() {
+        callsClear.inc();
         K currentKey = currentKeyProvider.getCurrentKey();
         KeyNamespaceKey<K, N> cacheKey;
         // Reuse sticky key if possible
@@ -367,6 +408,12 @@ public final class CachedInternalValueState<K, N, V> implements InternalValueSta
     }
 
     private void recordAccess(boolean isHit) {
+        if (isHit) {
+            cacheHits.inc();
+        } else {
+            cacheMisses.inc();
+        }
+
         if (!bypassEnabled) {
             return;
         }
@@ -391,6 +438,7 @@ public final class CachedInternalValueState<K, N, V> implements InternalValueSta
                 // If currently NOT bypassing, switch TO bypass if hit rate < threshold
                 if (shouldBypass) {
                     isBypassing = true;
+                    cacheBypass.inc();
                     flush(); // Essential: Flush dirty value to delegate before entering bypass
                              // (Write-Through) mode
                 }
@@ -499,6 +547,29 @@ public final class CachedInternalValueState<K, N, V> implements InternalValueSta
 
         V valueOrNull() {
             return isNull ? null : value;
+        }
+    }
+
+    private static final class NoOpCounter implements Counter {
+        @Override
+        public void inc() {
+        }
+
+        @Override
+        public void inc(long n) {
+        }
+
+        @Override
+        public void dec() {
+        }
+
+        @Override
+        public void dec(long n) {
+        }
+
+        @Override
+        public long getCount() {
+            return 0;
         }
     }
 }

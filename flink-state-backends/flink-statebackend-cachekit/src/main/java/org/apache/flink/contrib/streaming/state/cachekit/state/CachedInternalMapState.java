@@ -25,6 +25,8 @@ import org.apache.flink.contrib.streaming.state.cachekit.cache.PresenceCacheImpl
 import org.apache.flink.contrib.streaming.state.cachekit.cache.PrimitivePresenceCache;
 import org.apache.flink.contrib.streaming.state.cachekit.util.MurmurHash3;
 import org.apache.flink.core.memory.DataOutputSerializer;
+import org.apache.flink.metrics.Counter;
+import org.apache.flink.metrics.MetricGroup;
 import org.apache.flink.runtime.state.internal.InternalMapState;
 
 import javax.annotation.Nonnull;
@@ -64,6 +66,22 @@ public final class CachedInternalMapState<K, N, UK, UV> implements InternalMapSt
     private final int hitRateWindow;
     private final boolean iterationCacheFillEnabled;
     private final boolean usePrimitivePresenceCache;
+
+    // Metrics
+    private final transient MetricGroup metrics;
+    private final Counter callsGet;
+    private final Counter callsPut;
+    private final Counter callsPutAll;
+    private final Counter callsRemove;
+    private final Counter callsContains;
+    private final Counter l1ValueCacheHits;
+    private final Counter l1ValueCacheMisses;
+    private final Counter l2ValueCacheHits;
+    private final Counter l2ValueCacheMisses;
+    private final Counter presenceCacheHits;
+    private final Counter presenceCacheMisses;
+    private final Counter presenceCacheShortCircuit;
+
     private final TypeSerializer<K> keySerializer;
     private final TypeSerializer<N> namespaceSerializer;
     private final TypeSerializer<UK> userKeySerializer;
@@ -92,7 +110,8 @@ public final class CachedInternalMapState<K, N, UK, UV> implements InternalMapSt
             boolean bypassEnabled,
             double hitRateThreshold,
             int hitRateWindow,
-            boolean iterationCacheFillEnabled) {
+            boolean iterationCacheFillEnabled,
+            MetricGroup metricsGroup) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.currentKeyProvider = Objects.requireNonNull(currentKeyProvider, "currentKeyProvider");
         this.keyContextSetter = Objects.requireNonNull(keyContextSetter, "keyContextSetter");
@@ -163,6 +182,37 @@ public final class CachedInternalMapState<K, N, UK, UV> implements InternalMapSt
             this.l1ValueCache = new NoOpCachePolicy<>();
             this.l2ValueCache = new NoOpCachePolicy<>();
         }
+
+        // Initialize metrics
+        this.metrics = metricsGroup;
+        if (metricsGroup != null) {
+            MetricGroup cacheMetrics = metricsGroup.addGroup("cache");
+            this.callsGet = cacheMetrics.counter("calls.get");
+            this.callsPut = cacheMetrics.counter("calls.put");
+            this.callsPutAll = cacheMetrics.counter("calls.putAll");
+            this.callsRemove = cacheMetrics.counter("calls.remove");
+            this.callsContains = cacheMetrics.counter("calls.contains");
+            this.l1ValueCacheHits = cacheMetrics.counter("l1ValueCacheHits");
+            this.l1ValueCacheMisses = cacheMetrics.counter("l1ValueCacheMisses");
+            this.l2ValueCacheHits = cacheMetrics.counter("l2ValueCacheHits");
+            this.l2ValueCacheMisses = cacheMetrics.counter("l2ValueCacheMisses");
+            this.presenceCacheHits = cacheMetrics.counter("presenceCacheHits");
+            this.presenceCacheMisses = cacheMetrics.counter("presenceCacheMisses");
+            this.presenceCacheShortCircuit = cacheMetrics.counter("presenceShortCircuit");
+        } else {
+            this.callsGet = new NoOpCounter();
+            this.callsPut = new NoOpCounter();
+            this.callsPutAll = new NoOpCounter();
+            this.callsRemove = new NoOpCounter();
+            this.callsContains = new NoOpCounter();
+            this.l1ValueCacheHits = new NoOpCounter();
+            this.l1ValueCacheMisses = new NoOpCounter();
+            this.l2ValueCacheHits = new NoOpCounter();
+            this.l2ValueCacheMisses = new NoOpCounter();
+            this.presenceCacheHits = new NoOpCounter();
+            this.presenceCacheMisses = new NoOpCounter();
+            this.presenceCacheShortCircuit = new NoOpCounter();
+        }
     }
 
     // Helper to update lookup key safely without allocation
@@ -174,6 +224,7 @@ public final class CachedInternalMapState<K, N, UK, UV> implements InternalMapSt
 
     @Override
     public UV get(UK userKey) throws Exception {
+        callsGet.inc();
         if (userKey == null) {
             return null;
         }
@@ -196,16 +247,33 @@ public final class CachedInternalMapState<K, N, UK, UV> implements InternalMapSt
         }
 
         if (mapCacheEnabled) {
-            CachedMapValue<UV> cached = getCachedValue(currentKey); // Optimize getCachedValue to use lookupKey
-            if (cached != null) {
+            // Check L1 first
+            CachedMapValue<UV> l1Cached = l1ValueCache.get(lookupKey);
+            if (l1Cached != null) {
                 recordAccess(true);
-                return cached.valueOrNull();
+                l1ValueCacheHits.inc();
+                return l1Cached.valueOrNull();
             }
+            // Check L2
+            CachedMapValue<UV> l2Cached = l2ValueCache.get(lookupKey);
+            if (l2Cached != null) {
+                // Promote to L1
+                KeyNamespaceUserKey<K, N, UK> storage = new KeyNamespaceUserKey<>(currentKey, currentNamespace,
+                        userKey, keySerializer, namespaceSerializer, userKeySerializer);
+                l1ValueCache.put(storage, l2Cached);
+                l2ValueCache.remove(lookupKey);
+                recordAccess(true);
+                l2ValueCacheHits.inc();
+                return l2Cached.valueOrNull();
+            }
+            l1ValueCacheMisses.inc();
+            l2ValueCacheMisses.inc();
         }
         if (presenceCacheEnabled) {
             Boolean present = getPresence(currentKey, userKey); // Optimize getPresence
             if (present != null && !present) {
                 recordAccess(true);
+                presenceCacheShortCircuit.inc();
                 return null;
             }
         }
@@ -222,6 +290,7 @@ public final class CachedInternalMapState<K, N, UK, UV> implements InternalMapSt
 
     @Override
     public void put(UK userKey, UV userValue) throws Exception {
+        callsPut.inc();
         if (userKey == null) {
             return;
         }
@@ -247,6 +316,7 @@ public final class CachedInternalMapState<K, N, UK, UV> implements InternalMapSt
 
     @Override
     public void putAll(Map<UK, UV> map) throws Exception {
+        callsPutAll.inc();
         if (map == null || map.isEmpty()) {
             return;
         }
@@ -273,6 +343,7 @@ public final class CachedInternalMapState<K, N, UK, UV> implements InternalMapSt
 
     @Override
     public void remove(UK userKey) throws Exception {
+        callsRemove.inc();
         if (userKey == null) {
             return;
         }
@@ -293,6 +364,7 @@ public final class CachedInternalMapState<K, N, UK, UV> implements InternalMapSt
 
     @Override
     public boolean contains(UK userKey) throws Exception {
+        callsContains.inc();
         if (userKey == null) {
             return false;
         }
@@ -314,18 +386,40 @@ public final class CachedInternalMapState<K, N, UK, UV> implements InternalMapSt
         }
 
         if (mapCacheEnabled) {
-            CachedMapValue<UV> cached = getCachedValue(currentKey);
-            if (cached != null) {
+            // Check L1 first
+            CachedMapValue<UV> l1Cached = l1ValueCache.get(lookupKey);
+            if (l1Cached != null) {
                 recordAccess(true);
-                return !cached.isNull();
+                l1ValueCacheHits.inc();
+                return !l1Cached.isNull();
             }
+            // Check L2
+            CachedMapValue<UV> l2Cached = l2ValueCache.get(lookupKey);
+            if (l2Cached != null) {
+                // Promote to L1
+                KeyNamespaceUserKey<K, N, UK> storage = new KeyNamespaceUserKey<>(currentKey, currentNamespace,
+                        userKey, keySerializer, namespaceSerializer, userKeySerializer);
+                l1ValueCache.put(storage, l2Cached);
+                l2ValueCache.remove(lookupKey);
+                recordAccess(true);
+                l2ValueCacheHits.inc();
+                return !l2Cached.isNull();
+            }
+            l1ValueCacheMisses.inc();
+            l2ValueCacheMisses.inc();
         }
         if (presenceCacheEnabled) {
             Boolean present = getPresence(currentKey, userKey);
             if (present != null) {
                 recordAccess(true);
+                if (present) {
+                    presenceCacheHits.inc();
+                } else {
+                    presenceCacheShortCircuit.inc();
+                }
                 return present;
             }
+            presenceCacheMisses.inc();
         }
         boolean exists = delegate.contains(userKey);
         recordAccess(false);
@@ -938,6 +1032,29 @@ public final class CachedInternalMapState<K, N, UK, UV> implements InternalMapSt
 
         boolean isNull() {
             return isNull;
+        }
+    }
+
+    private static final class NoOpCounter implements Counter {
+        @Override
+        public void inc() {
+        }
+
+        @Override
+        public void inc(long n) {
+        }
+
+        @Override
+        public void dec() {
+        }
+
+        @Override
+        public void dec(long n) {
+        }
+
+        @Override
+        public long getCount() {
+            return 0;
         }
     }
 }

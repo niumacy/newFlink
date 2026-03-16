@@ -41,6 +41,9 @@ import org.apache.flink.runtime.state.ttl.TtlTimeProvider;
 import org.apache.flink.runtime.state.Keyed;
 import org.apache.flink.runtime.state.PriorityComparable;
 import org.apache.flink.util.Preconditions;
+import org.apache.flink.metrics.MetricGroup;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nonnull;
 
@@ -65,6 +68,8 @@ public class CacheKitKeyedStateBackend<K> extends AbstractKeyedStateBackend<K> {
 
     private static final long serialVersionUID = 1L;
 
+    private static final Logger LOG = LoggerFactory.getLogger(CacheKitKeyedStateBackend.class);
+
     private final AbstractKeyedStateBackend<K> delegate;
     private final int valueCacheMaxEntries;
     private final CachePolicyType valueCachePolicy;
@@ -83,6 +88,7 @@ public class CacheKitKeyedStateBackend<K> extends AbstractKeyedStateBackend<K> {
     private final double mapHitRateThreshold;
     private final int mapHitRateWindow;
     private final boolean mapIterationCacheFillEnabled;
+    private final MetricGroup metricGroup;
     private final Map<Object, Object> wrappersByDelegateIdentity = new IdentityHashMap<>();
 
     public CacheKitKeyedStateBackend(
@@ -109,7 +115,8 @@ public class CacheKitKeyedStateBackend<K> extends AbstractKeyedStateBackend<K> {
             boolean mapBypassEnabled,
             double mapHitRateThreshold,
             int mapHitRateWindow,
-            boolean mapIterationCacheFillEnabled) {
+            boolean mapIterationCacheFillEnabled,
+            MetricGroup metricGroup) {
         super(
                 kvStateRegistry,
                 keySerializer,
@@ -139,6 +146,7 @@ public class CacheKitKeyedStateBackend<K> extends AbstractKeyedStateBackend<K> {
         this.mapHitRateThreshold = mapHitRateThreshold;
         this.mapHitRateWindow = mapHitRateWindow;
         this.mapIterationCacheFillEnabled = mapIterationCacheFillEnabled;
+        this.metricGroup = metricGroup;
     }
 
     @Override
@@ -155,10 +163,17 @@ public class CacheKitKeyedStateBackend<K> extends AbstractKeyedStateBackend<K> {
             throws Exception {
         S state = delegate.getOrCreateKeyedState(namespaceSerializer, stateDescriptor);
         if (!(state instanceof InternalKvState)) {
+            LOG.info("CacheKit: State '{}' is not InternalKvState, skipping cache wrapping", stateDescriptor.getName());
             return state;
         }
 
         InternalKvState<K, N, ?> internal = (InternalKvState<K, N, ?>) state;
+        
+        // Log state type info for debugging
+        LOG.info("CacheKit: Checking state '{}', type={}, isInternalValueState={}, valueCacheMaxEntries={}", 
+                stateDescriptor.getName(), stateDescriptor.getType(), 
+                internal instanceof InternalValueState, valueCacheMaxEntries);
+        
         if (stateDescriptor.getType() == StateDescriptor.Type.VALUE
                 && internal instanceof InternalValueState
                 && valueCacheMaxEntries > 0) {
@@ -167,6 +182,12 @@ public class CacheKitKeyedStateBackend<K> extends AbstractKeyedStateBackend<K> {
                 return (S) existing;
             }
             InternalValueState<K, N, V> delegateValue = (InternalValueState<K, N, V>) internal;
+            String stateName = stateDescriptor.getName();
+            MetricGroup stateMetricsGroup = metricGroup != null
+                    ? metricGroup.addGroup("cachekit").addGroup("value_state").addGroup(stateName)
+                    : null;
+            LOG.info("CacheKit: Creating CachedInternalValueState for '{}', metricGroup={}, stateMetricsGroup={}",
+                    stateName, metricGroup, stateMetricsGroup);
             CachedInternalValueState<K, N, V> wrapped = new CachedInternalValueState<>(
                     delegateValue,
                     this::getCurrentKey,
@@ -176,7 +197,8 @@ public class CacheKitKeyedStateBackend<K> extends AbstractKeyedStateBackend<K> {
                     valueCacheLruOverflow,
                     valueBypassEnabled,
                     valueHitRateThreshold,
-                    valueHitRateWindow);
+                    valueHitRateWindow,
+                    stateMetricsGroup);
             wrappersByDelegateIdentity.put(internal, wrapped);
             return (S) wrapped;
         }
@@ -184,11 +206,20 @@ public class CacheKitKeyedStateBackend<K> extends AbstractKeyedStateBackend<K> {
         if (stateDescriptor.getType() == StateDescriptor.Type.MAP
                 && internal instanceof InternalMapState
                 && (mapPresenceCacheMaxEntries > 0 || mapCacheMaxEntries > 0)) {
+            // Log for debugging
+            LOG.info("CacheKit: Creating CachedInternalMapState for '{}', mapCacheMaxEntries={}, mapPresenceCacheMaxEntries={}",
+                    stateDescriptor.getName(), mapCacheMaxEntries, mapPresenceCacheMaxEntries);
             Object existing = wrappersByDelegateIdentity.get(internal);
             if (existing != null) {
                 return (S) existing;
             }
             InternalMapState<K, N, Object, Object> delegateMap = (InternalMapState<K, N, Object, Object>) internal;
+            String stateName = stateDescriptor.getName();
+            MetricGroup stateMetricsGroup = metricGroup != null
+                    ? metricGroup.addGroup("cachekit").addGroup("map_state").addGroup(stateName)
+                    : null;
+            LOG.info("CacheKit: Creating CachedInternalMapState for '{}', metricGroup={}, stateMetricsGroup={}",
+                    stateName, metricGroup, stateMetricsGroup);
             CachedInternalMapState<K, N, Object, Object> wrapped = new CachedInternalMapState<>(
                     delegateMap,
                     this::getCurrentKey,
@@ -203,10 +234,20 @@ public class CacheKitKeyedStateBackend<K> extends AbstractKeyedStateBackend<K> {
                     mapBypassEnabled,
                     mapHitRateThreshold,
                     mapHitRateWindow,
-                    mapIterationCacheFillEnabled);
+                    mapIterationCacheFillEnabled,
+                    stateMetricsGroup);
             wrappersByDelegateIdentity.put(internal, wrapped);
             return (S) wrapped;
         }
+
+        LOG.info("CacheKit: NOT wrapping state '{}', type={}, isValueState={}, isMapState={}, valueCacheMaxEntries={}, mapCacheMaxEntries={}, mapPresenceCacheMaxEntries={}",
+                stateDescriptor.getName(), 
+                stateDescriptor.getType(),
+                stateDescriptor.getType() == StateDescriptor.Type.VALUE,
+                stateDescriptor.getType() == StateDescriptor.Type.MAP,
+                valueCacheMaxEntries,
+                mapCacheMaxEntries,
+                mapPresenceCacheMaxEntries);
 
         return state;
     }
@@ -250,6 +291,10 @@ public class CacheKitKeyedStateBackend<K> extends AbstractKeyedStateBackend<K> {
                 return (IS) existing;
             }
             InternalValueState<K, N, SV> delegateValue = (InternalValueState<K, N, SV>) internal;
+            String stateName = stateDesc.getName();
+            MetricGroup stateMetricsGroup = metricGroup != null
+                    ? metricGroup.addGroup("cachekit").addGroup("value_state").addGroup(stateName)
+                    : null;
             CachedInternalValueState<K, N, SV> wrapped = new CachedInternalValueState<>(
                     delegateValue,
                     this::getCurrentKey,
@@ -259,7 +304,8 @@ public class CacheKitKeyedStateBackend<K> extends AbstractKeyedStateBackend<K> {
                     valueCacheLruOverflow,
                     valueBypassEnabled,
                     valueHitRateThreshold,
-                    valueHitRateWindow);
+                    valueHitRateWindow,
+                    stateMetricsGroup);
             wrappersByDelegateIdentity.put(internal, wrapped);
             return (IS) wrapped;
         }
@@ -272,6 +318,10 @@ public class CacheKitKeyedStateBackend<K> extends AbstractKeyedStateBackend<K> {
                 return (IS) existing;
             }
             InternalMapState<K, N, Object, Object> delegateMap = (InternalMapState<K, N, Object, Object>) internal;
+            String stateName = stateDesc.getName();
+            MetricGroup stateMetricsGroup = metricGroup != null
+                    ? metricGroup.addGroup("cachekit").addGroup("map_state").addGroup(stateName)
+                    : null;
             CachedInternalMapState<K, N, Object, Object> wrapped = new CachedInternalMapState<>(
                     delegateMap,
                     this::getCurrentKey,
@@ -286,7 +336,8 @@ public class CacheKitKeyedStateBackend<K> extends AbstractKeyedStateBackend<K> {
                     mapBypassEnabled,
                     mapHitRateThreshold,
                     mapHitRateWindow,
-                    mapIterationCacheFillEnabled);
+                    mapIterationCacheFillEnabled,
+                    stateMetricsGroup);
             wrappersByDelegateIdentity.put(internal, wrapped);
             return (IS) wrapped;
         }
